@@ -4,8 +4,9 @@ Does NOT know whether Etherscan shows social links; the user opens the link to c
 
   new_tokens.py --back 1800   scan the last N blocks, then exit
   new_tokens.py --loop        keep following new blocks
+  new_tokens.py --history 4   also send a list for the past 4 days (the free node keeps about 4)
 """
-import argparse, concurrent.futures as cf, gzip, json, os, pathlib, time, urllib.error, urllib.request
+import argparse, concurrent.futures as cf, gzip, http.client, json, os, pathlib, time, urllib.error, urllib.request
 
 RPC = "https://ethereum-rpc.publicnode.com"
 STATE = pathlib.Path(__file__).parent / "state" / "new_tokens_state.json"
@@ -68,6 +69,9 @@ def is_new(token, minted):
     # burns after launch may shrink supply slightly
     return minted >= 10**6 and supply > 0 and minted >= supply and minted <= supply * 2
 
+def count(t):
+    return sum(v > 0 for v in t["bal"].values())
+
 def process(block, receipts, st):
     rows = list(transfers(receipts))
     minted = {}
@@ -80,13 +84,13 @@ def process(block, receipts, st):
         if is_new(tok, amount):
             name, sym = text(call(tok, "0x06fdde03")), text(call(tok, "0x95d89b41"))
             if not any(s in f"{name} {sym}".lower() for s in SKIP):
-                st["tokens"][tok] = {"name": name, "sym": sym, "born": block, "bal": {}, "senders": [], "sent": False}
+                st["tokens"][tok] = {"name": name, "sym": sym, "born": block, "bal": {}, "senders": {}, "sent": False}
                 continue
         st["old"][tok] = block
     alerts = []
     for tok, frm, to, val, sender in rows:
         t = st["tokens"].get(tok)
-        if not t:
+        if not t or (t["sent"] and not st.get("history")):
             continue
         for who, delta in ((frm, -val), (to, val)):
             if who != ZERO:
@@ -95,10 +99,11 @@ def process(block, receipts, st):
                     t["bal"][who] = v
                 else:
                     t["bal"].pop(who, None)
-        if sender not in t["senders"]:
-            t["senders"].append(sender)
-        holders = sum(v > 0 for v in t["bal"].values())
-        if not t["sent"] and holders >= MIN_HOLDERS and len(t["senders"]) >= MIN_SENDERS:
+        t["senders"][sender] = 1
+        if t["sent"] or len(t["senders"]) < MIN_SENDERS:
+            continue
+        holders = count(t)
+        if holders >= MIN_HOLDERS:
             t["sent"] = True
             alerts.append(f"NEW {t['name']} ({t['sym']}) | {holders} holders | age {(block - t['born']) * 12 // 60} min | "
                           f"https://etherscan.io/token/{tok}")
@@ -110,15 +115,22 @@ def scan(first, last, st):
             blocks = range(s, min(s + 20, last + 1))
             for b, rec in zip(blocks, ex.map(lambda n: rpc("eth_getBlockReceipts", [hex(n)]), blocks)):
                 for a in process(b, rec, st):
-                    print(a, flush=True)
-                    st.setdefault("queue", []).append(a.replace(" | ", "\n"))
+                    if not st.get("history"):
+                        print(a, flush=True)
+                        st.setdefault("queue", []).append(a.replace(" | ", "\n"))
                 st["last"] = b
-            save(st)
+            if not st.get("history"):
+                save(st)
+            elif (s - first) % 2000 < 20:
+                print(f"{s - first} of {last - first} blocks", flush=True)
 
 def save(st):
     cut = st["last"] - KEEP_BLOCKS
     st["tokens"] = {k: v for k, v in st["tokens"].items() if v["born"] > cut}
     st["old"] = {k: v for k, v in st["old"].items() if v > cut}
+    for t in st["tokens"].values():
+        if t["sent"]:                 # already alerted: nothing more to follow
+            t["bal"], t["senders"] = {}, {}
     STATE.parent.mkdir(exist_ok=True)
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st))
@@ -131,19 +143,53 @@ def flush(st):
         return
     api = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
     while st.get("queue"):
-        body = json.dumps({"chat_id": chat, "text": st["queue"][0]}).encode()
-        req = urllib.request.Request(f"{api}/bot{token}/sendMessage", body, {"Content-Type": "application/json"})
-        try:
-            urllib.request.urlopen(req, timeout=20).close()
-        except urllib.error.HTTPError as e:   # never print the URL: it contains the token
-            save(st)
-            raise SystemExit(f"Telegram refused the message (HTTP {e.code}). Check the two secrets.")
-        except OSError:
+        body = json.dumps({"chat_id": chat, "text": st["queue"][0],
+                           "link_preview_options": {"is_disabled": True}}).encode()
+        for attempt in range(6):
+            wait = 5 * (attempt + 1)
+            req = urllib.request.Request(f"{api}/bot{token}/sendMessage", body, {"Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req, timeout=20).close()
+                break
+            except urllib.error.HTTPError as e:   # never print the URL: it contains the token
+                if e.code == 429:
+                    wait = int(e.headers.get("Retry-After") or 30) + 1
+                elif e.code < 500:
+                    save(st)
+                    raise SystemExit(f"Telegram refused the message (HTTP {e.code}). Check the two secrets.")
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(wait)
+        else:
             save(st)
             raise SystemExit("Telegram could not be reached. The alert will be retried.")
         st["queue"].pop(0)
         save(st)
         time.sleep(1)
+
+def history(days, live):
+    """Rescan past days and queue one list of every token that met the conditions, most holders first."""
+    end = live["last"]
+    start = end - int(days * 7200)
+    st = {"tokens": {}, "old": {}, "last": start - 1, "history": True}
+    scan(start, end, st)
+    hits = sorted((t for t in st["tokens"].items() if t[1]["sent"]), key=lambda x: -count(x[1]))
+    print(f"{len(st['tokens'])} new tokens, {len(hits)} met the conditions", flush=True)
+    msgs = [f"Last {days:g} days: {len(hits)} tokens met the conditions "
+            f"({MIN_HOLDERS}+ holders, {MIN_SENDERS}+ active wallets), out of {len(st['tokens'])} new tokens. "
+            "Sorted by holders now."]
+    for i in range(0, len(hits), 10):
+        msgs.append("\n\n".join(
+            f"{i + j + 1}. {t['name']} ({t['sym']})\n{count(t)} holders, {(end - t['born']) / 7200:.1f} days old\n"
+            f"https://etherscan.io/token/{tok}" for j, (tok, t) in enumerate(hits[i:i + 10])))
+        for tok, t in hits[i:i + 10]:
+            print(count(t), t["name"], t["sym"], tok, flush=True)
+    # keep following the ones that have not qualified yet
+    for tok, t in st["tokens"].items():
+        if tok not in live["tokens"] or not live["tokens"][tok]["sent"]:
+            live["tokens"][tok] = t
+    live["queue"] = live.get("queue", []) + msgs
+    save(live)
 
 def head():
     return int(rpc("eth_blockNumber", []), 16) - 3   # stay behind the tip to avoid reorgs
@@ -152,10 +198,17 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--back", type=int, default=0)
     p.add_argument("--loop", action="store_true")
+    p.add_argument("--history", type=float, default=0, metavar="DAYS")
     a = p.parse_args()
     st = json.loads(STATE.read_text()) if STATE.exists() else {"tokens": {}, "old": {}, "last": head() - a.back}
     if not STATE.exists():
         st["queue"] = ["Tracker is connected. Alerts will arrive here."]
+    for t in st["tokens"].values():
+        t["senders"] = dict.fromkeys(t["senders"], 1)
+    if a.history:
+        flush(st)
+        history(a.history, st)
+        flush(st)
     fails = 0
     while True:
         try:
