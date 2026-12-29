@@ -275,6 +275,7 @@ def main():
     if h > st["last"]:
         scan(st["last"] + 1, h, st)
     due(st)
+    save(st)                      # the other networks can take a while
     chains.run(st, ticker)
     save(st)
     watched = [t for t in st["tokens"].values() if t["sent"]]

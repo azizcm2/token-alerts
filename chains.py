@@ -8,6 +8,8 @@ import concurrent.futures as cf, http.client, json, statistics, time, urllib.err
 
 AGE, FIRST_AGE = 10, 13      # days; the first run also covers tokens up to FIRST_AGE days old
 MAX_WINDOW = 0.5             # days of launches handled per run on Base and Arbitrum
+STEP = 0.1                   # days handled at a time; progress is kept after each step
+START_UNTIL, STOP_AFTER = 30 * 60, 60 * 60   # seconds into a run: no new step / abandon the current one
 MAX_PAIRS = 10000            # pairs handled per run on BSC (roughly a day)
 HOLDERS, MIN_TXS = 100, 25   # MIN_TXS: distinct transactions, filters airdrop spam
 DAY = 86400
@@ -38,6 +40,15 @@ BSC_QUOTES = {"0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c": 5, "0x55d398326f9905
 class NodeError(RuntimeError):
     pass
 
+class TimeUp(RuntimeError):
+    pass
+
+started = time.time()
+
+def in_time():
+    if time.time() - started > STOP_AFTER:
+        raise TimeUp("out of time, the next run goes on from here")
+
 def post(url, body, tries=5):
     data = json.dumps(body).encode()
     for i in range(tries):
@@ -55,7 +66,7 @@ def rpc(url, method, params):
         d = post(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         if d.get("result") is not None:
             return d["result"]
-        if (d.get("error") or {}).get("code") != -32000 or "timed out" in str(d["error"]):
+        if (d.get("error") or {}).get("code") != -32000 or any(w in str(d["error"]) for w in ("timed out", "exceeds")):
             break                      # not a passing server problem
         time.sleep(2 * (attempt + 1))
     if d.get("result") is None:
@@ -90,6 +101,7 @@ def text(h):
     return "".join(c for c in b.decode("utf-8", "ignore") if c.isprintable()).strip()[:60]
 
 def logs(url, first, last, topics, address=None):
+    in_time()
     q = {"fromBlock": hex(first), "toBlock": hex(last), "topics": topics}
     if address:
         q["address"] = address
@@ -142,7 +154,15 @@ def base_candidates(a, b):
     return found
 
 def base_check(token, born, head):
-    chunk = lambda s: logs(BASE, s, min(s + 49999, head), [TRANSFER], token)
+    def chunk(s):
+        size = 50000
+        while True:
+            try:
+                return logs(BASE, s, min(s + size - 1, head), [TRANSFER], token)
+            except NodeError:                      # too busy a token for one query: a shorter sample will do
+                size //= 8
+                if size < 50:
+                    raise
     wallets = lambda: len({l["topics"][2] for l in seen if len(l["topics"]) == 3})
     seen = chunk(born)
     if wallets() < 15:
@@ -190,21 +210,31 @@ def named(url, found):
     return {t: (text(n), text(s)) for t, n, s in zip(toks, names, syms)}
 
 def by_events(url, log_url, candidates, check, cursor, now):
-    t0 = cursor or now - FIRST_AGE * DAY
-    t1 = min(now - AGE * DAY, t0 + MAX_WINDOW * DAY)
-    if t1 - t0 < 1800:
-        return t0, 0, {}, t0
+    begin = done = cursor or now - FIRST_AGE * DAY
+    end = min(now - AGE * DAY, begin + MAX_WINDOW * DAY)
     head = int(rpc(log_url, "eth_blockNumber", []), 16) - 20
-    found = candidates(block_at(log_url, t0, head), block_at(log_url, t1, head))
+    total, good = 0, {}
     def one(item):
         try:
             return item[0], check(*item, head)
         except NodeError as e:
             print(f"skipped {item[0]}: {e}", flush=True)
             return item[0], set()
-    with cf.ThreadPoolExecutor(8) as ex:
-        good = {t: w for t, w in ex.map(one, found.items()) if len(w) >= HOLDERS}
-    return t1, len(found), good, (t0 + t1) / 2
+    while end - done >= 1800 and time.time() - started < START_UNTIL:
+        t1 = min(end, done + STEP * DAY)
+        try:
+            found = candidates(block_at(log_url, done, head), block_at(log_url, t1, head))
+            with cf.ThreadPoolExecutor(8) as ex:
+                alive = {t: w for t, w in ex.map(one, found.items()) if len(w) >= HOLDERS}
+        except (NodeError, TimeUp) as e:
+            if done == begin:
+                raise
+            print(f"{url.split('/')[2]} stopped early: {e}", flush=True)
+            break                                  # keep the finished steps
+        total, done = total + len(found), t1
+        good.update(alive)
+        print(f"{url.split('/')[2]}: {len(found)} checked, {len(alive)} alive, {time.time() - started:.0f}s", flush=True)
+    return done, total, good, (begin + done) / 2
 
 def bsc_pairs(first, last):
     r = calls(BSC, [(PANCAKE_V2, f"0x1e3dd18b{i:064x}") for i in range(first, last)])
@@ -236,6 +266,7 @@ def bsc_run(cursor, now):
     if b - a < 200:
         return a, 0, {}, now
     def part(s):
+        in_time()
         pairs = bsc_pairs(s, min(s + 400, b))
         return bsc_reserves(pairs), pairs
     with cf.ThreadPoolExecutor(4) as ex:
@@ -267,7 +298,7 @@ def farmed(good, recent):
                 if len(low & set(m) & set(o)) >= len(low) * 0.4:
                     bad.add(t)
                     break
-    recent[:] = (recent + [[t, m] for t, m in marks.items()])[-60:]
+    recent[:] = (recent + [[t, m] for t, m in marks.items()])[-200:]
     return bad
 
 def run_chain(name, cursor, now, recent):
@@ -275,6 +306,7 @@ def run_chain(name, cursor, now, recent):
     site, url, why, work = CHAINS[name]
     cursor, total, good, launched = work(cursor, now)
     if not total:
+        print(f"{name}: nothing new to check", flush=True)
         return cursor, []
     bad = farmed(good, recent)
     names = named(url, good)
@@ -287,6 +319,8 @@ def run_chain(name, cursor, now, recent):
 
 def run(st, ticker):
     """Queue one message per 10 tokens. A ticker already sent on any chain is not sent again."""
+    global started
+    started = time.time()
     cur, fails, now = st.setdefault("chains", {}), st.setdefault("chain_fails", {}), time.time()
     seen = st.setdefault("chain_wallets", {})
     done, hits = st.setdefault("tickers", {}), []
