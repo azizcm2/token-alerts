@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ethereum: send a token's Etherscan link once, when it is 10 days old and still
+"""Ethereum (Base, Arbitrum and BSC are in chains.py): send a token's Etherscan link once, when it is 10 days old and still
 has real holders (checked again at 14, 21 and 30 days if not). Each ticker is sent only once: of several
 copies, the one with the most holders. Teams usually add social links to Etherscan well after launch.
 Does NOT know whether Etherscan shows social links; the user opens the link to check.
@@ -8,6 +8,8 @@ Does NOT know whether Etherscan shows social links; the user opens the link to c
   new_tokens.py --rescan 4    first re-read past days to refill the wallet lists (free node keeps about 4)
 """
 import argparse, concurrent.futures as cf, gzip, http.client, json, os, pathlib, time, unicodedata, urllib.error, urllib.request
+
+import chains
 
 RPC = "https://ethereum-rpc.publicnode.com"
 STATE = pathlib.Path(__file__).parent / "state" / "new_tokens_state.json"
@@ -145,7 +147,7 @@ def due(st):
                 if tok == best and held >= ALERT_HOLDERS:
                     done[key] = st["last"]
                     print(f"SEND {t['name']} ({t['sym']}) {tok}", flush=True)
-                    items.append(f"{t['name']} ({t['sym']})\n{age} days old, {ALERT_HOLDERS}+ holders\n"
+                    items.append(f"{t['name']} ({t['sym']})\nEthereum, {age} days old, {ALERT_HOLDERS}+ holders\n"
                                  f"https://etherscan.io/token/{tok}")
         for _, t, age in ready:
             t["stage"] = age
@@ -273,6 +275,8 @@ def main():
     if h > st["last"]:
         scan(st["last"] + 1, h, st)
     due(st)
+    chains.run(st, ticker)
+    save(st)
     watched = [t for t in st["tokens"].values() if t["sent"]]
     print(f"block {st['last']}, {len(st['tokens'])} tokens followed, {len(watched)} on the watch list, "
           f"{len(st.get('queue', []))} messages to send", flush=True)
