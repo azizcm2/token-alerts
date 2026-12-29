@@ -4,8 +4,8 @@ on:
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
-      history_days:
-        description: Also list matching tokens from the past days (max 4, 0 = off)
+      rescan_days:
+        description: Re-read past days to refill wallet lists (max 4, 0 = off)
         default: "0"
 permissions:
   contents: read
@@ -22,9 +22,9 @@ jobs:
           path: state
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
-      - run: python3 new_tokens.py --back 300 --history "${HISTORY_DAYS:-0}"
+      - run: python3 new_tokens.py --back 300 --rescan "${RESCAN_DAYS:-0}"
         env:
-          HISTORY_DAYS: ${{ inputs.history_days }}
+          RESCAN_DAYS: ${{ inputs.rescan_days }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       - uses: actions/cache/save@v4
