@@ -4,7 +4,7 @@ Base and Arbitrum nodes keep old events, so holders are counted (100+).
 The free BSC node keeps only about an hour of events, so there a token counts as alive when its
 PancakeSwap V2 pair traded in the last day and still holds real liquidity.
 """
-import concurrent.futures as cf, http.client, json, statistics, time, urllib.error, urllib.request
+import concurrent.futures as cf, http.client, json, statistics, threading, time, urllib.error, urllib.request
 
 AGE, FIRST_AGE = 10, 13      # days; the first run also covers tokens up to FIRST_AGE days old
 MAX_WINDOW = 0.5             # days of launches handled per run on Base and Arbitrum
@@ -49,13 +49,34 @@ def in_time():
     if time.time() - started > STOP_AFTER:
         raise TimeUp("out of time, the next run goes on from here")
 
-def post(url, body, tries=5):
+PER_SECOND = 6               # requests to one free node; they refuse faster callers
+turn, slot = threading.Lock(), {}
+
+def wait_turn(url):
+    with turn:
+        at = max(time.time(), slot.get(url, 0))
+        slot[url] = at + 1 / PER_SECOND
+    time.sleep(max(0, at - time.time()))
+
+def back_off(url, seconds):
+    """The node asked for fewer requests: everyone using it waits."""
+    with turn:
+        slot[url] = max(slot.get(url, 0), time.time() + seconds)
+
+def post(url, body, tries=6):
     data = json.dumps(body).encode()
     for i in range(tries):
+        wait_turn(url)
         try:
             req = urllib.request.Request(url, data, {"Content-Type": "application/json", "User-Agent": "token-tracker"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
+        except urllib.error.HTTPError as e:
+            err = e
+            if e.code == 429:
+                after = e.headers.get("Retry-After") or ""
+                back_off(url, min(int(after), 120) if after.isdigit() else 5 * 2 ** i)
+                continue
         except (OSError, http.client.HTTPException, ValueError) as e:
             err = e
         time.sleep(1.5 * (i + 1))
@@ -132,11 +153,11 @@ def block_at(url, ts, head):
             hi = mid
     return hi
 
-def holders(url, token, transfers):
-    """Wallets seen in these transfers that still hold the token (none when it looks like an airdrop)."""
-    if len({l["transactionHash"] for l in transfers}) < MIN_TXS:
+def holders(url, token, wallets, txs):
+    """Which of these wallets still hold the token (none when it looks like an airdrop)."""
+    if len(txs) < MIN_TXS or len(wallets) < HOLDERS:
         return set()
-    who = sorted({addr(l["topics"][2]) for l in transfers if len(l["topics"]) == 3} - {ZERO})[:600]
+    who = sorted(wallets)[:600]
     held = calls(url, [(token, "0x70a08231" + "0" * 24 + w[2:]) for w in who])
     return {w for w, h in zip(who, held) if num(h) > 0}
 
@@ -153,31 +174,52 @@ def base_candidates(a, b):
                 found.setdefault((pair - BASE_QUOTES).pop(), int(l["blockNumber"], 16))
     return found
 
-def base_check(token, born, head):
-    def chunk(s):
-        size = 50000
-        while True:
+def base_logs(group, first, last):
+    """Transfers of up to 10 tokens at once (the node's limit), split up when they are too busy."""
+    try:
+        return logs(BASE, first, last, [TRANSFER], group)
+    except NodeError:
+        if len(group) > 1:
+            mid = len(group) // 2
+            return base_logs(group[:mid], first, last) + base_logs(group[mid:], first, last)
+        if last - first < 50:
+            raise
+        return base_logs(group, first, first + (last - first) // 8)     # a shorter sample will do
+
+def base_thin(found, head):
+    """-> {token: (wallets, transactions)} for new tokens that found enough buyers."""
+    seen = {t: (set(), set()) for t in found}
+    old = dict.fromkeys(found, 0)
+    def read(toks, window):
+        """window(birth block of the first token in the group) -> block range"""
+        toks = sorted(toks, key=found.get)
+        def part(group):
+            first, last = window(found[group[0]])
             try:
-                return logs(BASE, s, min(s + size - 1, head), [TRANSFER], token)
-            except NodeError:                      # too busy a token for one query: a shorter sample will do
-                size //= 8
-                if size < 50:
-                    raise
-    wallets = lambda: len({l["topics"][2] for l in seen if len(l["topics"]) == 3})
-    seen = chunk(born)
-    if wallets() < 15:
-        seen += chunk(head - 49999)
-        if wallets() < 15:
-            return set()
-    before = chunk(born - 60000)
-    if sum(int(l["blockNumber"], 16) < born - 10000 for l in before) > 20:
-        return set()                               # an old token that only got a new pool
-    step = max(50000, (head - born) // 8)
-    for s in range(born + 50000, head, step):
-        if wallets() >= 300:
-            break
-        seen += chunk(s)
-    return holders(BASE, token, seen)
+                return base_logs(group, first, min(last, head))
+            except NodeError as e:
+                print(f"skipped {group}: {e}", flush=True)
+                return []
+        with cf.ThreadPoolExecutor(4) as ex:
+            for ls in ex.map(part, [toks[i:i + 10] for i in range(0, len(toks), 10)]):
+                for l in ls:
+                    t = l["address"].lower()
+                    if len(l["topics"]) == 3:
+                        seen[t][0].add(addr(l["topics"][2]))
+                        seen[t][1].add(l["transactionHash"])
+                        old[t] += int(l["blockNumber"], 16) < found[t] - 10000
+    few = lambda n, toks: [t for t in toks if len(seen[t][0]) < n]
+    read(found, lambda born: (born, born + 49999))
+    read(few(15, found), lambda born: (head - 49999, head))
+    live = [t for t in found if len(seen[t][0]) >= 15]
+    read(live, lambda born: (born - 60000, born - 10001))
+    live = [t for t in live if old[t] <= 20]       # the others are old tokens that got a new pool
+    for i in range(1, 9):
+        read(few(300, live), lambda born: (born + (head - born) * i // 9, born + (head - born) * i // 9 + 49999))
+    return {t: seen[t] for t in live}
+
+def base_check(token, seen, head):
+    return holders(BASE, token, seen[0] - {ZERO}, seen[1])
 
 def arb_candidates(a, b):
     found = {}
@@ -198,7 +240,9 @@ def arb_check(token, born, head):
     span = head - born
     while True:
         try:
-            return holders(ARB, token, logs(ARB_LOGS, born, born + span, [TRANSFER], token))
+            ls = logs(ARB_LOGS, born, born + span, [TRANSFER], token)
+            return holders(ARB, token, {addr(l["topics"][2]) for l in ls if len(l["topics"]) == 3} - {ZERO},
+                           {l["transactionHash"] for l in ls})
         except NodeError:                          # too busy a token for one query
             span //= 8
             if span < 2000:
@@ -209,7 +253,7 @@ def named(url, found):
     names, syms = calls(url, [(t, "0x06fdde03") for t in toks]), calls(url, [(t, "0x95d89b41") for t in toks])
     return {t: (text(n), text(s)) for t, n, s in zip(toks, names, syms)}
 
-def by_events(url, log_url, candidates, check, cursor, now):
+def by_events(url, log_url, candidates, check, cursor, now, thin=lambda found, head: found):
     begin = done = cursor or now - FIRST_AGE * DAY
     end = min(now - AGE * DAY, begin + MAX_WINDOW * DAY)
     head = int(rpc(log_url, "eth_blockNumber", []), 16) - 20
@@ -225,7 +269,7 @@ def by_events(url, log_url, candidates, check, cursor, now):
         try:
             found = candidates(block_at(log_url, done, head), block_at(log_url, t1, head))
             with cf.ThreadPoolExecutor(8) as ex:
-                alive = {t: w for t, w in ex.map(one, found.items()) if len(w) >= HOLDERS}
+                alive = {t: w for t, w in ex.map(one, thin(found, head).items()) if len(w) >= HOLDERS}
         except (NodeError, TimeUp) as e:
             if done == begin:
                 raise
@@ -282,7 +326,7 @@ def bsc_run(cursor, now):
     return b, len(rows), good, statistics.quantiles([r[2] for _, r in rows if r[2]] or [now, now], n=4)[0]
 
 CHAINS = {
-    "Base": ("basescan.org", BASE, "100+ holders", lambda c, now: by_events(BASE, BASE, base_candidates, base_check, c, now)),
+    "Base": ("basescan.org", BASE, "100+ holders", lambda c, now: by_events(BASE, BASE, base_candidates, base_check, c, now, base_thin)),
     "Arbitrum": ("arbiscan.io", ARB, "100+ holders", lambda c, now: by_events(ARB, ARB_LOGS, arb_candidates, arb_check, c, now)),
     "BSC": ("bscscan.com", BSC, "traded in the last day", bsc_run),
 }
