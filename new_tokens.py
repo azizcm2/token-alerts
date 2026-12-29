@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Ethereum: send a token's Etherscan link when it turns 7, 14, 21 and 30 days old,
-if it still has real holders. Teams usually add social links to Etherscan well after launch.
+"""Ethereum: send a token's Etherscan link once, when it is 10 days old and still
+has real holders (checked again at 14, 21 and 30 days if not). Each ticker is sent only once: of several
+copies, the one with the most holders. Teams usually add social links to Etherscan well after launch.
 Does NOT know whether Etherscan shows social links; the user opens the link to check.
 
   new_tokens.py               catch up to the newest block, send what is due, exit
   new_tokens.py --rescan 4    first re-read past days to refill the wallet lists (free node keeps about 4)
 """
-import argparse, concurrent.futures as cf, gzip, http.client, json, os, pathlib, time, urllib.error, urllib.request
+import argparse, concurrent.futures as cf, gzip, http.client, json, os, pathlib, time, unicodedata, urllib.error, urllib.request
 
 RPC = "https://ethereum-rpc.publicnode.com"
 STATE = pathlib.Path(__file__).parent / "state" / "new_tokens_state.json"
@@ -15,7 +16,7 @@ ZERO = "0x" + "0" * 40
 DAY = 7200                          # blocks
 MIN_HOLDERS, MIN_SENDERS = 50, 25   # to get on the watch list; senders filters airdrop spam
 KEEP_BLOCKS = 7 * DAY               # a token has this long to get on the watch list
-MILESTONES = (7, 14, 21, 30)        # days old
+MILESTONES = (10, 14, 21, 30)        # days old
 ALERT_HOLDERS = 100                 # still holding at a milestone
 MAX_SEEN = 5000                     # wallets remembered per token
 SKIP = ("uniswap v2", "uni-v2", "lp token", " lp", "sushiswap")
@@ -89,8 +90,14 @@ def watch(t):
             remember(t, who)
     t["bal"], t["senders"] = {}, {}
 
-def holders_now(token, wallets):
-    """Count wallets that still hold the token, stopping once there are enough."""
+def ticker(tok, t):
+    """PEPE, $pepe and Pepe++ count as the same ticker."""
+    plain = unicodedata.normalize("NFKC", t["sym"]).casefold()
+    return "".join(c for c in plain if c.isalnum()) or plain or tok
+
+def holders_now(token, t, stop=None):
+    """Count wallets that still hold the token, stopping early at `stop`."""
+    wallets = list(t.get("seen", {}))[::-1]
     held = 0
     for i in range(0, len(wallets), 40):
         body = json.dumps([{"jsonrpc": "2.0", "id": k, "method": "eth_call",
@@ -109,24 +116,39 @@ def holders_now(token, wallets):
         else:
             raise RuntimeError("could not read balances")
         held += sum(int(x.get("result") or "0x0", 16) > 0 for x in rows if x.get("result") != "0x")
-        if held >= ALERT_HOLDERS:
+        if stop and held >= stop:
             break
     return held
 
 def due(st):
-    """Queue links for watched tokens that just reached a milestone and are still alive."""
-    items = []
-    for tok, t in list(st["tokens"].items()):
-        if not t["sent"]:
-            continue
-        reached = [m for m in MILESTONES if st["last"] - t["born"] >= m * DAY]
-        if reached and reached[-1] > t.get("stage", 0):
-            alive = holders_now(tok, list(t.get("seen", {}))[::-1]) >= ALERT_HOLDERS
-            t["stage"] = reached[-1]
-            print(f"{reached[-1]} days {'ALIVE' if alive else 'dead'} {t['name']} ({t['sym']}) {tok}", flush=True)
-            if alive:
-                items.append(f"{t['name']} ({t['sym']})\n{reached[-1]} days old, {ALERT_HOLDERS}+ holders\n"
-                             f"https://etherscan.io/token/{tok}")
+    """Queue links for watched tokens that reached a milestone, are alive, and lead their ticker."""
+    items, done = [], st.setdefault("tickers", {})
+    groups = {}
+    for tok, t in st["tokens"].items():
+        if t["sent"]:
+            groups.setdefault(ticker(tok, t), []).append((tok, t))
+    for key, group in groups.items():
+        ready = []
+        for tok, t in group:
+            reached = [m for m in MILESTONES if st["last"] - t["born"] >= m * DAY]
+            if reached and reached[-1] > t.get("stage", 0):
+                ready.append((tok, t, reached[-1]))
+        if ready and key not in done:
+            if len(group) == 1:
+                tok, t = group[0]
+                best, held = tok, holders_now(tok, t, ALERT_HOLDERS)
+            else:   # copies: only the one with the most holders may be sent, now or when it is old enough
+                counts = {tok: holders_now(tok, t) for tok, t in group}
+                best = max(counts, key=counts.get)
+                held = counts[best]
+            for tok, t, age in ready:
+                if tok == best and held >= ALERT_HOLDERS:
+                    done[key] = st["last"]
+                    print(f"SEND {t['name']} ({t['sym']}) {tok}", flush=True)
+                    items.append(f"{t['name']} ({t['sym']})\n{age} days old, {ALERT_HOLDERS}+ holders\n"
+                                 f"https://etherscan.io/token/{tok}")
+        for _, t, age in ready:
+            t["stage"] = age
     for i in range(0, len(items), 10):
         st.setdefault("queue", []).append("\n\n".join(items[i:i + 10]))
     save(st)
