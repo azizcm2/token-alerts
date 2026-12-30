@@ -4,18 +4,23 @@ Base and Arbitrum nodes keep old events, so holders are counted (100+).
 The free BSC node keeps only about an hour of events, so there a token counts as alive when its
 PancakeSwap V2 pair traded in the last day and still holds real liquidity.
 """
-import concurrent.futures as cf, http.client, json, statistics, threading, time, urllib.error, urllib.request
+import concurrent.futures as cf, http.client, json, re, statistics, threading, time, urllib.error, urllib.request
 
 AGE, FIRST_AGE = 10, 13      # days; the first run also covers tokens up to FIRST_AGE days old
-MAX_WINDOW = 0.5             # days of launches handled per run on Base and Arbitrum
+MAX_WINDOW = 1.0             # days of launches handled per run on Base and Arbitrum
 STEP = 0.1                   # days handled at a time; progress is kept after each step
-START_UNTIL, STOP_AFTER = 30 * 60, 60 * 60   # seconds into a run: no new step / abandon the current one
+START_UNTIL, STOP_AFTER = 75 * 60, 95 * 60   # seconds into a run: no new step / abandon the current one
 MAX_PAIRS = 10000            # pairs handled per run on BSC (roughly a day)
 HOLDERS, MIN_TXS = 100, 25   # MIN_TXS: distinct transactions, filters airdrop spam
 DAY = 86400
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 ZERO = "0x" + "0" * 40
 SPAM = ("uniswap v", "uni-v2", "lp token", " lp", "sushiswap", "aerodrome", "pancake", "vault")
+CHINESE = re.compile("[\u3005-\u3007\u3100-\u312f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
+
+def unwanted(name, sym):
+    both = f"{name} {sym}"
+    return bool(CHINESE.search(both)) or any(s in both.lower() for s in SPAM)
 
 BASE = "https://base-rpc.publicnode.com"
 ARB_LOGS, ARB = "https://arb1.arbitrum.io/rpc", "https://arbitrum-one-rpc.publicnode.com"
@@ -356,7 +361,7 @@ def run_chain(name, cursor, now, recent):
     names = named(url, good)
     size = lambda v: len(v) if isinstance(v, set) else v
     hits = [(size(v), t, *names[t], f"{name}, about {round((now - launched) / DAY)} days old, {why}\nhttps://{site}/token/{t}")
-            for t, v in good.items() if t not in bad and not any(s in " ".join(names[t]).lower() for s in SPAM)]
+            for t, v in good.items() if t not in bad and not unwanted(*names[t])]
     print(f"{name}: launches around {time.strftime('%d %b %H:%M', time.gmtime(launched))}, {total} checked, "
           f"{len(good)} alive, {len(bad)} farmed, {len(hits)} left", flush=True)
     return cursor, hits

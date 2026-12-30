@@ -127,7 +127,7 @@ def due(st):
     items, done = [], st.setdefault("tickers", {})
     groups = {}
     for tok, t in st["tokens"].items():
-        if t["sent"]:
+        if t["sent"] and not chains.CHINESE.search(t["name"] + t["sym"]):
             groups.setdefault(ticker(tok, t), []).append((tok, t))
     for key, group in groups.items():
         ready = []
