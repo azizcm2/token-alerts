@@ -3,10 +3,6 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
-    inputs:
-      rescan_days:
-        description: Re-read past days to refill wallet lists (max 4, 0 = off)
-        default: "0"
 permissions:
   contents: read
 concurrency:
@@ -14,21 +10,20 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
         with:
           path: state
-          key: state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: state-
-      - run: python3 new_tokens.py --back 300 --rescan "${RESCAN_DAYS:-0}"
+          key: trustwallet-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: trustwallet-
+      - run: python3 tracker.py --back 300
         env:
-          RESCAN_DAYS: ${{ inputs.rescan_days }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       - uses: actions/cache/save@v4
         if: always()
         with:
           path: state
-          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          key: trustwallet-${{ github.run_id }}-${{ github.run_attempt }}
