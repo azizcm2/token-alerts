@@ -1,14 +1,25 @@
-"""Telegram alerts for tokens whose teams just applied to Trust Wallet's public token list.
+"""Telegram alerts for token projects that just applied to a public list with their social links.
 
-Teams send their website and social links with the application (a pull request to
-github.com/trustwallet/assets), so every alert has social links. No paid service is used.
+Sources: DefiLlama's free project list, and GitHub lists where teams submit their own website and
+social links (as pull requests). No paid service is used.
 """
-import argparse, http.client, json, os, pathlib, re, subprocess, tempfile, time, unicodedata
+import http.client, json, os, pathlib, re, subprocess, tempfile, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 
-SOURCE = "https://github.com/trustwallet/assets"
+LLAMA = "https://api.llama.fi/protocols"
+LISTS = {                    # GitHub list: (shown as, token files)
+    "trustwallet/assets": ("Trust Wallet", "blockchains/*/assets/*/info.json"),
+    "ethereum-optimism/ethereum-optimism.github.io": ("Superchain list", "data/*/data.json"),
+    "ethereum-lists/tokens": ("Ethereum Lists", "tokens/*/*.json"),
+    "MyEtherWallet/ethereum-lists": ("MyEtherWallet", "src/tokens/*/*.json"),
+    "TP-Lab/tokens": ("TokenPocket", "*/*/*.json"),
+    "consenlabs/token-profile": ("imToken", "erc20/*.json"),
+}
+FOLDERS = {"ethereum": "ethereum", "eth": "ethereum", "erc20": "ethereum", "smartchain": "smartchain", "bsc": "smartchain",
+           "base": "base", "arbitrum": "arbitrum", "arb": "arbitrum"}
+FIRST_DAYS = 30              # how far back a newly added list is read
+LLAMA_DAYS = 60              # DefiLlama listings younger than this are considered
 STATE = pathlib.Path(__file__).parent / "state" / "trustwallet.json"
-FILES = "blockchains/*/assets/*/info.json"
 KEEP = 1500                  # latest applications to watch: teams often correct theirs
 CHAINS = {                   # folder: (label, explorer, node)
     "ethereum": ("Ethereum", "etherscan.io", "https://ethereum-rpc.publicnode.com"),
@@ -23,13 +34,22 @@ SOCIALS = {"x.com": "X", "twitter.com": "X", "t.me": "Telegram", "telegram.me": 
 KNOWN = {"USDT", "USDC", "BTC", "ETH", "BNB", "DAI", "BUSD", "SOL", "XRP", "TRX", "WBTC", "WETH", "WBNB", "BTCB", "USD1", "FDUSD"}
 COPY = re.compile(r"\b(tether|usd coin|flash|fake|scam|spam|honeypot)\b|^(bitcoin|ethereum|bnb|solana)$", re.I)
 
+# free hosting: serious projects have a site of their own
+FREE_SITES = ("sites.google.com", "play.google.com", "apps.apple.com", "linktr.ee", "github.com", "github.io", "netlify.app",
+              "vercel.app", "pages.dev", "web.app", "firebaseapp.com", "wixsite.com", "wordpress.com", "blogspot.com",
+              "weebly.com", "carrd.co", "medium.com", "notion.site", "gitbook.io", "muse.ai", "opensea.io", "coinmarketcap.com",
+              "coingecko.com", "dexscreener.com", "geckoterminal.com", "pump.fun")
+
+class Failed(RuntimeError):
+    pass
+
 def git(repo, *args):
     for attempt in range(4):
         r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=600)
         if r.returncode == 0:
             return r.stdout
         time.sleep(5 * attempt + 1)
-    raise SystemExit(f"git {args[0]} failed: {r.stderr.strip()[-300:]}")
+    raise Failed(f"git {args[0]} failed: {r.stderr.strip()[-300:]}")
 
 def host(url):
     h = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -43,24 +63,37 @@ def link(url):
     except ValueError:
         return ""
 
+def on(url, sites):
+    return any(host(url) == s or host(url).endswith("." + s) for s in sites)
+
 def socials(info):
+    """Lists write links as [{name, url}] or {name: url}; some give only an X handle."""
+    urls = []
+    for part in (info.get("links"), info.get("social")):
+        urls += part.values() if isinstance(part, dict) else [x.get("url") for x in part or [] if isinstance(x, dict)]
+    handle = str(info.get("twitter") or "").strip().lstrip("@")
+    urls.append(f"https://x.com/{handle}" if re.fullmatch(r"\w{2,15}", handle) else handle)
     found = {}
-    for x in info.get("links") or []:
-        url = link(x.get("url")) if isinstance(x, dict) else ""
-        label = next((v for k, v in SOCIALS.items() if host(url) == k or host(url).endswith("." + k)), None)
-        if label and urllib.parse.urlsplit(url).path.strip("/"):
+    for url in map(link, urls):
+        label = next((v for k, v in SOCIALS.items() if on(url, [k])), None) if url else None
+        path = urllib.parse.urlsplit(url).path.strip("/")
+        if label and path and not (label == "X" and "/" in path):      # a post is not an account
             found.setdefault(label, url)
     return found
 
+def own_site(info):
+    site = link(info.get("website"))
+    return "" if not site or on(site, FREE_SITES) or on(site, SOCIALS) or on(site, [v[1] for v in CHAINS.values()]) else site
+
 def wanted(info):
-    if not isinstance(info, dict) or info.get("status") != "active":
+    if not isinstance(info, dict) or info.get("status", "active") != "active":
         return False
     name, sym = str(info.get("name") or ""), str(info.get("symbol") or "")
     if any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in name + sym):
         return False                                   # Chinese names, and lookalike letters used by copies
     if re.sub(r"[^A-Z0-9]", "", sym.upper().replace("₮", "T")) in KNOWN or COPY.search(name):
         return False
-    return bool(socials(info))
+    return bool(socials(info)) and (bool(own_site(info)) or "listed" in info)
 
 def has_code(node, address):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_getCode", "params": [address, "latest"]}).encode()
@@ -74,96 +107,159 @@ def has_code(node, address):
         except (OSError, http.client.HTTPException, ValueError):
             pass
         time.sleep(3 * (attempt + 1))
-    raise SystemExit(f"{host(node)} does not answer. The next run tries again.")
+    raise Failed(f"{host(node)} does not answer")
 
-def locate(folder, address, info):
+def locate(chain, address, info):
     """The network the contract is really on: applications sometimes name the wrong one."""
     said = host(link(info.get("explorer")))
-    for c in [folder] + [c for c, v in CHAINS.items() if v[1] == said and c != folder]:
+    for c in dict.fromkeys([chain] + [c for c, v in CHAINS.items() if v[1] == said or info.get("anywhere")]):
         if has_code(CHAINS[c][2], address):
             return c
 
-def project(info, address):
-    """Tokens of one project share a website; without a site of its own, the token stands alone."""
-    site = link(info.get("website"))
-    if not site or host(site) in {v[1] for v in CHAINS.values()} | set(SOCIALS):
-        return address, ""
-    p = urllib.parse.urlsplit(site)
-    shared = host(site) in ("sites.google.com", "play.google.com", "linktr.ee", "github.com", "apps.apple.com")
-    return (host(site) + (p.path.rstrip("/") + "?" + p.query if shared else "")).lower(), site
+def keys(info):
+    """What identifies a project across lists: its website and its X account."""
+    x = socials(info).get("X")
+    return ([host(own_site(info))] if own_site(info) else []) + \
+           (["x:" + urllib.parse.urlsplit(x).path.strip("/").lower()] if x else [])
 
-def collect(texts, st):
-    """[(path, json text)] -> alerts, one per project"""
-    groups = {}
-    for path, raw in texts:
-        folder, address = path.split("/")[1], path.split("/")[3]
-        if folder not in CHAINS or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+def tokens(path, info):
+    """[(chain, address)] named by a token file"""
+    if isinstance(info.get("tokens"), dict):           # Superchain list
+        found = [(k, v.get("address")) for k, v in info["tokens"].items() if isinstance(v, dict)]
+    else:
+        parts = re.sub(r"(/info)?\.json$", "", path).split("/")
+        found = [(next((x for x in parts[:-1] if x in FOLDERS), ""), parts[-1])]
+    return [(FOLDERS[c], a) for c, a in found if c in FOLDERS and re.fullmatch(r"0x[0-9a-fA-F]{40}", str(a))]
+
+def collect(entries, source, st):
+    """[(info, [(chain, address)])] -> alerts, one per project"""
+    groups = []
+    for info, toks in entries:
+        if not toks or not wanted(info):
             continue
-        try:
-            info = json.loads(raw)
-        except ValueError:
+        ids = set(keys(info)) | {a.lower() for _, a in toks}
+        if ids & st["sent"].keys():
             continue
-        if not wanted(info):
+        real = {(c, a.lower()): a for c, a in ((locate(c, a, info), a) for c, a in toks[:6]) if c}
+        if not real:
+            print(f"no contract: {info.get('name')} {toks}", flush=True)
             continue
-        key, site = project(info, address.lower())
-        if key in st["sent"] or address.lower() in st["sent"]:
-            continue
-        chain = locate(folder, address, info)
-        if not chain:
-            print(f"no contract: {info.get('name')} {folder} {address}", flush=True)
-            continue
-        g = groups.setdefault(key, {"info": info, "site": site, "tokens": {}})
-        g["tokens"].setdefault((chain, address.lower()), address)
+        same = next((g for g in groups if g["ids"] & ids), None)
+        if same:
+            same["ids"] |= ids
+            same["tokens"].update(real)
+        else:
+            groups.append({"info": info, "ids": ids, "tokens": real})
     out = []
-    for key, g in groups.items():
+    for g in groups:
         info, toks = g["info"], list(g["tokens"].items())
-        lines = [f"{' '.join(str(info['name']).split())[:60]} ({' '.join(str(info['symbol']).split())[:20]})"]
+        short = lambda v, n: " ".join(str(v).split())[:n]
+        lines = [f"{short(info['name'], 60)} ({short(info['symbol'], 20)})"]
         lines += [f"{CHAINS[c][0]}: https://{CHAINS[c][1]}/token/{a}" for (c, _), a in toks[:3]]
         if len(toks) > 3:
             lines.append(f"and {len(toks) - 3} more tokens from this project")
-        if g["site"]:
-            lines.append(f"Website: {g['site']}")
+        if own_site(info):
+            lines.append(f"Website: {own_site(info)}")
         lines += [f"{k}: {u}" for k, u in list(socials(info).items())[:5]]
+        lines.append(f"Source: {source}" + (f", {info['listed']}" if info.get("listed") else ""))
         out.append("\n".join(lines))
-        for k in [key] + [a for _, a in g["tokens"]]:
-            st["sent"][k] = int(time.time())
-        print("SEND", lines[0], lines[1], flush=True)
+        st["sent"].update(dict.fromkeys(g["ids"], int(time.time())))
+        print("SEND", source, "|", lines[0], "|", lines[1], flush=True)
     return out
 
-def scan(st, back):
-    with tempfile.TemporaryDirectory() as tmp:
-        repo = tmp + "/list.git"
-        git(tmp, "clone", "-q", "--bare", "--filter=blob:none", "--depth=1", "--single-branch", SOURCE, repo)
-        main = git(repo, "rev-parse", "HEAD").strip()
+def scan_list(name, st):
+    label, files = LISTS[name]
+    old = st["lists"].get(name)
+    with tempfile.TemporaryDirectory() as repo:
+        git(repo, "init", "-q", "--bare")
+        for k, v in (("url", f"https://github.com/{name}"), ("promisor", "true"), ("partialclonefilter", "blob:none")):
+            git(repo, "config", f"remote.origin.{k}", v)
+        fetch = lambda *refs: git(repo, "fetch", "-q", "--depth=1", "--filter=blob:none", "origin", *refs)
+        fetch("+HEAD:refs/heads/list")
+        main = git(repo, "rev-parse", "refs/heads/list").strip()
         heads = {}
         for line in git(repo, "ls-remote", "origin", "refs/pull/*/head").splitlines():
             sha, ref = line.split("\t")
             heads[int(ref.split("/")[2])] = sha
         latest = sorted(heads)[-KEEP:]
-        if "heads" in st:
-            todo = [n for n in latest if st["heads"].get(str(n)) != heads[n]]
-        else:
-            todo = latest[-back:] if back else []
-        texts, seen = [], set()
-        def read(old, new):
-            paths = git(repo, "diff", "--name-only", "--no-renames", "--diff-filter=A", old, new, "--", FILES).splitlines()
-            paths = [p for p in paths if p.split("/")[1] in CHAINS]
-            for p in paths if len(paths) <= 40 else []:
-                blob = git(repo, "rev-parse", f"{new}:{p}").strip()
-                if (p, blob) not in seen:
-                    seen.add((p, blob))
-                    texts.append((p, git(repo, "cat-file", "blob", blob)))
+        todo = [n for n in latest if old["heads"].get(str(n)) != heads[n]] if old else latest[-300:]
         for i in range(0, len(todo), 50):
-            git(repo, "fetch", "-q", "--depth=1", "--filter=blob:none", "origin",
-                *[f"+refs/pull/{n}/head:refs/pr/{n}" for n in todo[i:i + 50]])
+            fetch(*[f"+refs/pull/{n}/head:refs/pr/{n}" for n in todo[i:i + 50]])
+        if not old and todo:
+            dated = git(repo, "for-each-ref", "--format=%(refname:lstrip=2) %(committerdate:unix)", "refs/pr").splitlines()
+            fresh = {int(l.split()[0]) for l in dated if int(l.split()[1]) > time.time() - FIRST_DAYS * 86400}
+            todo = [n for n in todo if n in fresh]
+        entries, seen = [], set()
+        def read(a, b):
+            paths = [p for p in git(repo, "diff", "--name-only", "--no-renames", "--diff-filter=A", a, b, "--",
+                                    f":(glob){files}").splitlines()
+                     if p.startswith("data/") or any(x in FOLDERS for x in p.split("/")[:-1])]
+            for p in paths if len(paths) <= 40 else []:
+                blob = git(repo, "rev-parse", f"{b}:{p}").strip()
+                if (p, blob) in seen:
+                    continue
+                seen.add((p, blob))
+                try:
+                    info = json.loads(git(repo, "cat-file", "blob", blob))
+                except ValueError:                     # the team will correct its file
+                    continue
+                if isinstance(info, dict):
+                    info["name"] = info.get("name") or info.get("symbol")      # imToken gives no name...
+                    info["anywhere"] = p.startswith("erc20/")                  # ...and no network
+                    entries.append((info, tokens(p, info)))
         for n in todo:
             read(main, f"refs/pr/{n}")
-        if st.get("main") and st["main"] != main:      # applications accepted since the last run
-            git(repo, "fetch", "-q", "--depth=1", "--filter=blob:none", "origin", st["main"])
-            read(st["main"], main)
-        alerts = collect(texts, st)
-        st["heads"], st["main"] = {str(n): heads[n] for n in latest}, main
-        print(f"{len(todo)} new or changed applications, {len(texts)} token files, {len(alerts)} alerts", flush=True)
+        if old and old["main"] != main:                # applications accepted since the last run
+            fetch(old["main"])
+            read(old["main"], main)
+        alerts = collect(entries, label, st)
+    st["lists"][name] = {"heads": {str(n): heads[n] for n in latest}, "main": main}
+    print(f"{label}: {len(todo)} new or changed applications, {len(entries)} token files, {len(alerts)} alerts", flush=True)
+    return alerts
+
+def scan_llama(st):
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(LLAMA, headers={"User-Agent": "token-tracker"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                every = json.load(r)
+            break
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            err = e
+            time.sleep(5 * (attempt + 1))
+    else:
+        raise Failed(f"DefiLlama: {err}")
+    limit, entries = time.time() - LLAMA_DAYS * 86400, []
+    plain = lambda p: str(p.get("address") or "").split(":")[-1].lower()
+    # an established project adding another product is not new
+    known = {plain(p) for p in every if (p.get("listedAt") or 0) < limit}
+    for p in every:
+        if (p.get("listedAt") or 0) < limit or plain(p) in known:
+            continue
+        chain, _, address = str(p.get("address") or "").rpartition(":")
+        chain = FOLDERS.get(chain or "ethereum")
+        if chain and re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+            tvl = p.get("tvl") or 0
+            entries.append(({"name": p.get("name"), "symbol": p.get("symbol"), "website": p.get("url"), "twitter": p.get("twitter"),
+                             "listed": f"{p.get('category')}" + (f", ${tvl:,.0f} locked" if tvl >= 1000 else "")}, [(chain, address)]))
+    alerts = collect(entries, "DefiLlama", st)
+    print(f"DefiLlama: {len(entries)} recent projects with a token, {len(alerts)} alerts", flush=True)
+    return alerts
+
+def scan(st):
+    if "heads" in st:                                  # state of the first version
+        st["lists"] = {"trustwallet/assets": {"heads": st.pop("heads"), "main": st.pop("main")}}
+    st.setdefault("lists", {})
+    fails, alerts = st.setdefault("fails", {}), []
+    for name in ["DefiLlama", *LISTS]:
+        try:
+            alerts += scan_llama(st) if name == "DefiLlama" else scan_list(name, st)
+            fails[name] = 0
+        except Exception as e:                         # one broken source must not stop the others
+            fails[name] = fails.get(name, 0) + 1
+            print(f"PROBLEM {name}: {e!r}", flush=True)
+            if fails[name] == 5:
+                alerts.append(f"{name} has failed 5 times in a row. Its alerts are paused until it recovers.")
     text = ""
     for a in alerts:
         if text and len(text) + len(a) > 3500:
@@ -208,11 +304,8 @@ def flush(st):
         time.sleep(1)
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--back", type=int, default=0, help="applications to read on the very first run")
-    a = p.parse_args()
     st = json.loads(STATE.read_text()) if STATE.exists() else {"sent": {}, "queue": []}
-    scan(st, a.back)
+    scan(st)
     save(st)
     print(f"{len(st['queue'])} messages to send", flush=True)
     flush(st)

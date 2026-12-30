@@ -18,7 +18,7 @@ jobs:
           path: state
           key: trustwallet-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: trustwallet-
-      - run: python3 tracker.py --back 300
+      - run: python3 tracker.py
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
