@@ -19,6 +19,8 @@ FOLDERS = {"ethereum": "ethereum", "eth": "ethereum", "erc20": "ethereum", "smar
            "base": "base", "arbitrum": "arbitrum", "arb": "arbitrum"}
 FIRST_DAYS = 30              # how far back a newly added list is read
 LLAMA_DAYS = 60              # DefiLlama listings younger than this are considered
+EARLY_DAYS = 30              # the same for projects without a token
+NOT_LEADS = {"CEX", "Chain", "Canonical Bridge", "Foundation", "Interface", "Risk Curators"}
 STATE = pathlib.Path(__file__).parent / "state" / "trustwallet.json"
 KEEP = 1500                  # latest applications to watch: teams often correct theirs
 CHAINS = {                   # folder: (label, explorer, node)
@@ -243,8 +245,40 @@ def scan_llama(st):
             entries.append(({"name": p.get("name"), "symbol": p.get("symbol"), "website": p.get("url"), "twitter": p.get("twitter"),
                              "listed": f"{p.get('category')}" + (f", ${tvl:,.0f} locked" if tvl >= 1000 else "")}, [(chain, address)]))
     alerts = collect(entries, "DefiLlama", st)
-    print(f"DefiLlama: {len(entries)} recent projects with a token, {len(alerts)} alerts", flush=True)
-    return alerts
+    early = no_token(every, st)
+    print(f"DefiLlama: {len(entries)} recent projects with a token, {len(alerts)} alerts, {len(early)} without a token", flush=True)
+    return alerts + early
+
+def no_token(every, st):
+    """New projects with no token address yet. Remembered apart, so the token still gets its own alert later."""
+    limit = time.time() - EARLY_DAYS * 86400
+    def ids(p):
+        info = {"website": p.get("url"), "twitter": p.get("twitter")}
+        return set(keys(info)) | ({"parent:" + str(p["parentProtocol"])} if p.get("parentProtocol") else set())
+    def has_token(p):
+        return str(p.get("address") or "-") != "-" or p.get("gecko_id") or p.get("cmcId")
+    # teams that were listed before, or have a token under another product
+    known = set().union(*(ids(p) for p in every if (p.get("listedAt") or 0) < limit or has_token(p)))
+    out = []
+    for p in sorted(every, key=lambda p: -(p.get("tvl") or 0)):
+        info = {"name": p.get("name"), "symbol": "", "website": p.get("url"), "twitter": p.get("twitter"), "listed": "x"}
+        mine = ids(p)
+        if ((p.get("listedAt") or 0) < limit or has_token(p) or p.get("category") in NOT_LEADS or not wanted(info)
+                or (p.get("category") == "RWA" and not p.get("chains"))     # funds and banks
+                or mine & known or mine & st["sent"].keys() or {"early " + k for k in mine} & st["sent"].keys()):
+            continue
+        st["sent"].update({"early " + k: int(time.time()) for k in mine})
+        tvl, chains = p.get("tvl") or 0, p.get("chains") or []
+        lines = [" ".join(str(p["name"]).split())[:60], "No token listed yet"]
+        lines.append(f"{p.get('category')}" + (f" on {', '.join(chains[:3])}" if chains else "") + (f", ${tvl:,.0f} locked" if tvl >= 1000 else ""))
+        if own_site(info):
+            lines.append(f"Website: {own_site(info)}")
+        lines += [f"{k}: {u}" for k, u in socials(info).items()]
+        if re.fullmatch(r"[\w.-]+", str(p.get("slug") or "")):
+            lines.append(f"Details: https://defillama.com/protocol/{p['slug']}")
+        out.append("\n".join(lines))
+        print("SEND early |", " | ".join(lines[0:3:2]), flush=True)
+    return out
 
 def scan(st):
     if "heads" in st:                                  # state of the first version

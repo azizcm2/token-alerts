@@ -18,6 +18,7 @@ Rules:
 
 - One message per project, across all sources.
 - GitHub applications need a social link and a website of their own (free page hosts do not count).
+- DefiLlama projects from new teams are also sent when they have no token yet (marked "No token listed yet", any network).
 - Skipped: names with non-Latin letters, copies of well-known coins, addresses with no contract.
 - Being listed does not mean a project is genuine, or that its explorer page shows the same links.
 
