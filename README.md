@@ -13,6 +13,7 @@ Sources:
   [MyEtherWallet](https://github.com/MyEtherWallet/ethereum-lists/pulls),
   [TokenPocket](https://github.com/TP-Lab/tokens/pulls),
   [imToken](https://github.com/consenlabs/token-profile/pulls)
+- New blockchains with their own coin: [Chainlist](https://github.com/ethereum-lists/chains/pulls)
 
 Rules:
 

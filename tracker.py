@@ -14,6 +14,7 @@ LISTS = {                    # GitHub list: (shown as, token files)
     "MyEtherWallet/ethereum-lists": ("MyEtherWallet", "src/tokens/*/*.json"),
     "TP-Lab/tokens": ("TokenPocket", "*/*/*.json"),
     "consenlabs/token-profile": ("imToken", "erc20/*.json"),
+    "ethereum-lists/chains": ("Chainlist", "_data/chains/*.json"),
 }
 FOLDERS = {"ethereum": "ethereum", "eth": "ethereum", "erc20": "ethereum", "smartchain": "smartchain", "bsc": "smartchain",
            "base": "base", "arbitrum": "arbitrum", "arb": "arbitrum"}
@@ -39,7 +40,7 @@ COPY = re.compile(r"\b(tether|usd coin|flash|fake|scam|spam|honeypot)\b|^(bitcoi
 # free hosting: serious projects have a site of their own
 FREE_SITES = ("sites.google.com", "play.google.com", "apps.apple.com", "linktr.ee", "github.com", "github.io", "netlify.app",
               "vercel.app", "pages.dev", "web.app", "firebaseapp.com", "wixsite.com", "wordpress.com", "blogspot.com",
-              "weebly.com", "carrd.co", "medium.com", "notion.site", "gitbook.io", "muse.ai", "opensea.io", "coinmarketcap.com",
+              "weebly.com", "carrd.co", "medium.com", "notion.site", "gitbook.io", "duckdns.org", "lovable.app", "replit.app", "workers.dev", "onrender.com", "muse.ai", "opensea.io", "coinmarketcap.com",
               "coingecko.com", "dexscreener.com", "geckoterminal.com", "pump.fun")
 
 class Failed(RuntimeError):
@@ -169,8 +170,33 @@ def collect(entries, source, st):
         print("SEND", source, "|", lines[0], "|", lines[1], flush=True)
     return out
 
+def new_chains(entries, st):
+    """New blockchains with a coin and a website of their own. [(info, application number or None)] -> alerts"""
+    out = []
+    for info, number in entries:
+        coin = info.get("nativeCurrency") if isinstance(info.get("nativeCurrency"), dict) else {}
+        name, sym = " ".join(str(info.get("name") or "").split()), " ".join(str(coin.get("symbol") or "").split())
+        site = own_site({"website": info.get("infoURL")})
+        ids = {f"chain:{info.get('chainId')}", f"chain {host(site)}"}
+        if (not site or not sym or info.get("faucets") or info.get("status") == "deprecated"
+                or re.search(r"test|devnet|sepolia|staging|sandbox", f"{name} {info.get('title')} {host(site)}", re.I)
+                or any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in name + sym)
+                or re.sub(r"[^A-Z0-9]", "", sym.upper()) in KNOWN or ids & st["sent"].keys()):
+            continue
+        st["sent"].update(dict.fromkeys(ids, int(time.time())))
+        lines = [f"{name[:60]} ({sym[:20]})", "New blockchain with its own coin", f"Website: {site}"]
+        explorer = next((link(x.get("url")) for x in info.get("explorers") or [] if isinstance(x, dict)), "")
+        if explorer:
+            lines.append(f"Explorer: {explorer}")
+        if number:
+            lines.append(f"Application: https://github.com/ethereum-lists/chains/pull/{number}")
+        out.append("\n".join(lines + ["Source: Chainlist"]))
+        print("SEND chain |", lines[0], "|", site, flush=True)
+    return out
+
 def scan_list(name, st):
     label, files = LISTS[name]
+    blockchains = label == "Chainlist"
     old = st["lists"].get(name)
     with tempfile.TemporaryDirectory() as repo:
         git(repo, "init", "-q", "--bare")
@@ -192,10 +218,10 @@ def scan_list(name, st):
             fresh = {int(l.split()[0]) for l in dated if int(l.split()[1]) > time.time() - FIRST_DAYS * 86400}
             todo = [n for n in todo if n in fresh]
         entries, seen = [], set()
-        def read(a, b):
+        def read(a, b, number=None):
             paths = [p for p in git(repo, "diff", "--name-only", "--no-renames", "--diff-filter=A", a, b, "--",
                                     f":(glob){files}").splitlines()
-                     if p.startswith("data/") or any(x in FOLDERS for x in p.split("/")[:-1])]
+                     if blockchains or p.startswith("data/") or any(x in FOLDERS for x in p.split("/")[:-1])]
             for p in paths if len(paths) <= 40 else []:
                 blob = git(repo, "rev-parse", f"{b}:{p}").strip()
                 if (p, blob) in seen:
@@ -205,18 +231,20 @@ def scan_list(name, st):
                     info = json.loads(git(repo, "cat-file", "blob", blob))
                 except ValueError:                     # the team will correct its file
                     continue
-                if isinstance(info, dict):
+                if isinstance(info, dict) and blockchains:
+                    entries.append((info, number))
+                elif isinstance(info, dict):
                     info["name"] = info.get("name") or info.get("symbol")      # imToken gives no name...
                     info["anywhere"] = p.startswith("erc20/")                  # ...and no network
                     entries.append((info, tokens(p, info)))
         for n in todo:
-            read(main, f"refs/pr/{n}")
+            read(main, f"refs/pr/{n}", n)
         if old and old["main"] != main:                # applications accepted since the last run
             fetch(old["main"])
             read(old["main"], main)
-        alerts = collect(entries, label, st)
+        alerts = new_chains(entries, st) if blockchains else collect(entries, label, st)
     st["lists"][name] = {"heads": {str(n): heads[n] for n in latest}, "main": main}
-    print(f"{label}: {len(todo)} new or changed applications, {len(entries)} token files, {len(alerts)} alerts", flush=True)
+    print(f"{label}: {len(todo)} new or changed applications, {len(entries)} files, {len(alerts)} alerts", flush=True)
     return alerts
 
 def scan_llama(st):
